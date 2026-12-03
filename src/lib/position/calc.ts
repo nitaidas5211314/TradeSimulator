@@ -42,8 +42,11 @@ export interface PositionInput {
   maintenanceMarginRate: number;
   /** 单边手续费率，小数 */
   feeRate: number;
-  /** 已追加保证金，单位同 MARGIN_UNIT */
-  addedMargin: number;
+  /**
+   * 已有仓位可直接指定保证金，单位同 MARGIN_UNIT。
+   * 不填（NaN / <= 0）时按「名义价值 / 杠杆」推导；预估开仓模式忽略该字段。
+   */
+  margin?: number;
 }
 
 export interface MarkToMarket {
@@ -77,9 +80,11 @@ export interface PositionEstimate {
   /** 币本位为合约张数（1 张 = 1 美元）；现货与 U本位为 BTC 数量 */
   contracts: number;
   marginUnit: "USDT" | "BTC";
+  /** 按杠杆推导的理论初始保证金 */
   initialMargin: number;
+  /** 实际保证金超出理论初始保证金的部分（通常来自补仓） */
   addedMargin: number;
-  /** 当前保证金 = 初始 + 已追加 */
+  /** 当前保证金 = 直接指定的保证金，或初始保证金 */
   margin: number;
   openFee: number;
   /** 按当前价预估的平仓手续费 */
@@ -259,7 +264,7 @@ export function positionValueAt(input: ValueAtInput): MarkToMarket {
 
 export function validatePositionInput(input: PositionInput): string | null {
   if (!isPositive(input.entryPrice)) return "请输入有效的买入 / 开仓价格";
-  if (!isPositive(input.qty)) return "请输入有效的 BTC 数量";
+  if (!isPositive(input.qty)) return "请输入有效的数量 / 名义价值";
   if (input.mode === "existing" && !isPositive(input.markPrice)) return "请输入有效的当前价格";
   if (!Number.isFinite(input.feeRate) || input.feeRate < 0 || input.feeRate > 0.01) {
     return "手续费率须在 0% ~ 1% 之间";
@@ -269,7 +274,9 @@ export function validatePositionInput(input: PositionInput): string | null {
   if (!(input.maintenanceMarginRate >= 0 && input.maintenanceMarginRate < 0.5)) {
     return "维持保证金率须在 0% ~ 50% 之间";
   }
-  if (!Number.isFinite(input.addedMargin) || input.addedMargin < 0) return "已追加保证金不能为负";
+  if (input.margin !== undefined && Number.isFinite(input.margin) && input.margin < 0) {
+    return "持仓保证金不能为负";
+  }
   return null;
 }
 
@@ -291,10 +298,13 @@ export function computePosition(input: PositionInput): PositionEstimate | null {
 
   const notional = entryPrice * qty;
   const initialMargin = initialMarginOf(asset, notional, entryPrice, leverage);
-  // 预估开仓按杠杆确定保证金，不叠加已追加金额
-  const addedMargin =
-    asset === "spot" || mode === "plan" ? 0 : Math.max(Number.isFinite(input.addedMargin) ? input.addedMargin : 0, 0);
-  const margin = initialMargin + addedMargin;
+  // 已有仓位允许直接指定保证金（抄交易所「保证金」）；其余情况按杠杆推导
+  const specifiedMargin =
+    asset !== "spot" && mode === "existing" && Number.isFinite(input.margin) && (input.margin ?? 0) > 0
+      ? (input.margin as number)
+      : 0;
+  const margin = specifiedMargin > 0 ? specifiedMargin : initialMargin;
+  const addedMargin = Math.max(margin - initialMargin, 0);
   const marginUnit = MARGIN_UNIT[asset];
 
   // 币本位手续费以 BTC 计：名义价值 × 费率 / 价格 = 数量 × 费率

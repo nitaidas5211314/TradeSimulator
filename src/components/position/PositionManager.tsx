@@ -10,6 +10,8 @@ import { fmtPct, fmtPrice, fmtTime, fmtUsd, pnlClass, roundPrice } from "@/lib/f
 import {
   ASSET_CLASS_LABEL,
   computePosition,
+  initialMarginOf,
+  marginForLiquidation,
   positionValueAt,
   topUpToLiquidation,
   validatePositionInput,
@@ -22,28 +24,37 @@ import {
 
 // 仓位管理：现货 / U本位 / 币本位三种资产的开仓成本估算与已有仓位风险模拟
 
+type QtyUnit = "btc" | "usd";
+
 interface Form {
   /** 计划买入价（预估）或开仓均价（已有仓位） */
   entryPrice: string;
   qty: string;
+  /** 数量口径：BTC 数量 / USDT 名义价值；币本位建议用名义价值，避开交易所按标记价折算 */
+  qtyUnit: QtyUnit;
   markPrice: string;
   leverage: string;
   /** 百分比 */
   maintenanceMarginRate: string;
   /** 百分比 */
   feeRate: string;
-  addedMargin: string;
+  /** 持仓保证金（交易所「保证金」），留空按杠杆推导 */
+  margin: string;
+  /** 交易所强平价，用于反推有效保证金 */
+  exchangeLiq: string;
   target: string;
 }
 
 const DEFAULT_FORM: Form = {
   entryPrice: "65000",
   qty: "0.1",
+  qtyUnit: "btc",
   markPrice: "68000",
   leverage: "10",
   maintenanceMarginRate: "0.5",
   feeRate: "0.05",
-  addedMargin: "0",
+  margin: "",
+  exchangeLiq: "",
   target: "",
 };
 
@@ -68,6 +79,7 @@ export default function PositionManager() {
   const [mode, setMode] = useState<PositionMode>("plan");
   const [side, setSide] = useState<PositionSide>("long");
   const [form, setForm] = useState<Form>(DEFAULT_FORM);
+  const [calibrationMsg, setCalibrationMsg] = useState("");
 
   const patch = (next: Partial<Form>) => setForm((f) => ({ ...f, ...next }));
 
@@ -82,20 +94,25 @@ export default function PositionManager() {
     setForm((f) => ({ ...f, entryPrice: text, markPrice: text }));
   }, [live.ticker]);
 
+  const entryNum = parseNum(form.entryPrice);
+  const qtyNum = parseNum(form.qty);
+  // 名义价值口径按开仓价折算成 BTC 数量，统一交给计算内核
+  const qtyBtc = form.qtyUnit === "btc" ? qtyNum : entryNum > 0 ? qtyNum / entryNum : Number.NaN;
+
   const input = useMemo<PositionInput>(
     () => ({
       asset,
       mode,
       side,
-      entryPrice: parseNum(form.entryPrice),
-      qty: parseNum(form.qty),
+      entryPrice: entryNum,
+      qty: qtyBtc,
       markPrice: parseNum(form.markPrice),
       leverage: parseNum(form.leverage),
       maintenanceMarginRate: parseNum(form.maintenanceMarginRate) / 100,
       feeRate: parseNum(form.feeRate) / 100,
-      addedMargin: parseNum(form.addedMargin) || 0,
+      margin: parseNum(form.margin),
     }),
-    [asset, mode, side, form],
+    [asset, mode, side, entryNum, qtyBtc, form.markPrice, form.leverage, form.maintenanceMarginRate, form.feeRate, form.margin],
   );
 
   const errorMsg = useMemo(() => validatePositionInput(input), [input]);
@@ -104,9 +121,16 @@ export default function PositionManager() {
   const isSpot = asset === "spot";
   const isInverse = asset === "inverse";
   const unit = estimate?.marginUnit ?? "USDT";
+  const leverageNum = parseNum(form.leverage);
 
   const markPrice = mode === "existing" && Number.isFinite(input.markPrice) ? input.markPrice : input.entryPrice;
-  const notionalPreview = Number.isFinite(input.entryPrice * input.qty) ? input.entryPrice * input.qty : 0;
+  const notionalPreview = Number.isFinite(entryNum * qtyBtc) ? entryNum * qtyBtc : 0;
+
+  // 保证金留空时按杠杆推导，作为输入框占位提示
+  const derivedMarginPreview = useMemo(() => {
+    if (isSpot || !(notionalPreview > 0) || !(leverageNum >= 1) || !(entryNum > 0)) return null;
+    return initialMarginOf(asset, notionalPreview, entryNum, leverageNum);
+  }, [asset, isSpot, notionalPreview, entryNum, leverageNum]);
 
   // 目标强平价为空时，默认把强平价再推远 8%
   const defaultTarget = useMemo(() => {
@@ -130,7 +154,7 @@ export default function PositionManager() {
           ...input,
           asset: kind,
           mode: "existing",
-          addedMargin: 0,
+          margin: 0,
           side: kind === "spot" ? "long" : side,
         }),
       ),
@@ -169,6 +193,8 @@ export default function PositionManager() {
 
   const detailRows = useMemo(() => {
     if (!estimate) return [];
+    const marginTol = isInverse ? 1e-8 : 0.01;
+    const marginDiff = estimate.margin - estimate.initialMargin;
     const rows: { label: string; value: string; sub?: string; className?: string }[] = [
       { label: "开仓价格", value: `${fmtPrice(estimate.entryPrice)} USDT` },
       { label: "数量", value: `${fmtBtc(estimate.qty)} BTC`, sub: `名义价值 ${fmtUsd(estimate.notional)} USDT` },
@@ -223,22 +249,23 @@ export default function PositionManager() {
       {
         label: "初始保证金",
         value: isInverse ? `${fmtBtc(estimate.initialMargin)} BTC` : `${fmtUsd(estimate.initialMargin)} USDT`,
-        sub: isInverse ? `≈ ${fmtUsd(estimate.initialMargin * estimate.markPrice)} USDT` : undefined,
+        sub: isInverse
+          ? `按 ${estimate.leverage}x · ≈ ${fmtUsd(estimate.initialMargin * estimate.markPrice)} USDT`
+          : `按 ${estimate.leverage}x 杠杆`,
       },
       ...(estimate.mode === "existing"
         ? [
             {
-              label: "已追加保证金",
-              value: isInverse ? `${fmtBtc(estimate.addedMargin)} BTC` : `${fmtUsd(estimate.addedMargin)} USDT`,
-            },
-          ]
-        : []),
-      ...(estimate.mode === "existing"
-        ? [
-            {
-              label: "当前保证金",
+              label: "持仓保证金",
               value: isInverse ? `${fmtBtc(estimate.margin)} BTC` : `${fmtUsd(estimate.margin)} USDT`,
-              sub: isInverse ? `≈ ${fmtUsd(estimate.margin * estimate.markPrice)} USDT` : undefined,
+              sub:
+                Math.abs(marginDiff) <= marginTol
+                  ? isInverse
+                    ? `≈ ${fmtUsd(estimate.margin * estimate.markPrice)} USDT`
+                    : "按杠杆推导"
+                  : marginDiff > 0
+                    ? "直接填写，含补仓或全仓其他抵押"
+                    : "低于初始保证金，按实际杠杆计",
             },
           ]
         : []),
@@ -314,8 +341,8 @@ export default function PositionManager() {
           ? isInverse
             ? `≈ ${fmtUsd(estimate.initialMargin * estimate.markPrice)} USDT`
             : "即最大亏损（逐仓全损）"
-          : estimate.addedMargin > 0
-            ? `初始 ${amount(estimate.initialMargin)} + 追加`
+          : Math.abs(estimate.margin - estimate.initialMargin) > (isInverse ? 1e-8 : 0.01)
+            ? `按 ${estimate.leverage}x 初始 ${amount(estimate.initialMargin)}`
             : subUsd(estimate.margin),
       },
       {
@@ -368,22 +395,63 @@ export default function PositionManager() {
 
   const tol = unit === "BTC" ? 1e-6 : 0.01;
   const amountText = (v: number) => (unit === "BTC" ? `${fmtBtc(v)} BTC` : `${fmtUsd(v)} USDT`);
+  const formatMargin = (v: number) => String(unit === "BTC" ? Number(v.toFixed(6)) : Number(v.toFixed(2)));
 
   const applyTopUp = () => {
     if (!estimate || !topUp || topUp.delta <= 0) return;
-    const next = estimate.addedMargin + topUp.delta;
+    const next = estimate.margin + topUp.delta;
     patch({
-      addedMargin: String(unit === "BTC" ? Number(next.toFixed(6)) : Number(next.toFixed(2))),
+      margin: formatMargin(next),
       // 固定目标价，避免默认目标随强平价移动后继续要求补仓
       target: String(roundPrice(target)),
     });
+    setCalibrationMsg("");
+  };
+
+  // 用交易所强平价反推有效保证金：全仓下该值包含账户其他抵押，能复现真实强平价
+  const calibrateMargin = () => {
+    if (!estimate) return;
+    const price = parseNum(form.exchangeLiq);
+    const required = marginForLiquidation(
+      asset,
+      side,
+      estimate.entryPrice,
+      estimate.qty,
+      price,
+      input.maintenanceMarginRate,
+    );
+    if (required === null || !Number.isFinite(required) || required <= 0) {
+      setCalibrationMsg("该价格反推不出有效保证金：多单需低于开仓价，空单需高于开仓价");
+      return;
+    }
+    patch({ margin: formatMargin(required) });
+    setCalibrationMsg(
+      `已校准：有效保证金 ${amountText(required)}，可复现 ${fmtPrice(price)} 的强平价；ROE 改按该有效保证金计`,
+    );
   };
 
   const changeAsset = (next: AssetClass) => {
     if (next === asset) return;
     setAsset(next);
-    // 保证金单位随资产变化，追加金额清零避免误读
-    patch({ addedMargin: "0", target: "" });
+    // 保证金单位随资产变化，清空直接填写的保证金与校准价，避免 BTC / USDT 混用
+    patch({ margin: "", exchangeLiq: "", target: "" });
+    setCalibrationMsg("");
+  };
+
+  const switchQtyUnit = (next: QtyUnit) => {
+    if (next === form.qtyUnit) return;
+    if (!(entryNum > 0) || !Number.isFinite(qtyNum)) {
+      patch({ qtyUnit: next });
+      return;
+    }
+    // 换单位保持同一笔仓位：BTC 数量 × 开仓价 = USDT 名义价值
+    patch({
+      qtyUnit: next,
+      qty:
+        next === "usd"
+          ? String(Number((qtyNum * entryNum).toFixed(2)))
+          : String(Number((qtyNum / entryNum).toFixed(6))),
+    });
   };
 
   const fillLive = () => {
@@ -448,13 +516,27 @@ export default function PositionManager() {
                   min={0}
                 />
               </Field>
-              <Field label="数量">
-                <NumberInput value={form.qty} onChange={(qty) => patch({ qty })} suffix="BTC" min={0} />
-              </Field>
+              <QtyField
+                label={form.qtyUnit === "btc" ? "数量" : "名义价值"}
+                value={form.qty}
+                unit={form.qtyUnit}
+                onChange={(qty) => patch({ qty })}
+                onUnitChange={switchQtyUnit}
+              />
             </div>
-            <p className="text-[11px] text-muted">
-              {mode === "plan" ? "买入" : "持仓"} {fmtBtc(parseNum(form.qty) || 0)} BTC，名义价值约{" "}
-              <span className="num text-fg">{fmtUsd(notionalPreview)}</span> USDT
+            <p className="text-[11px] leading-snug text-muted">
+              {form.qtyUnit === "btc" ? (
+                <>
+                  {mode === "plan" ? "买入" : "持仓"} {fmtBtc(qtyBtc || 0)} BTC，名义价值约{" "}
+                  <span className="num text-fg">{fmtUsd(notionalPreview)}</span> USDT
+                </>
+              ) : (
+                <>
+                  名义价值约 <span className="num text-fg">{fmtUsd(notionalPreview)}</span> USDT ≈ {fmtBtc(qtyBtc || 0)} BTC
+                  （按开仓价）
+                </>
+              )}
+              {isInverse && "。币本位 1 张 = 1 美元，名义价值即张数"}
             </p>
 
             {mode === "existing" && (
@@ -508,9 +590,63 @@ export default function PositionManager() {
                 </div>
 
                 {mode === "existing" && (
-                  <Field label="已追加保证金" hint={`单位 ${unit}，用于模拟补仓后的强平价`}>
-                    <NumberInput value={form.addedMargin} onChange={(addedMargin) => patch({ addedMargin })} suffix={unit} min={0} />
-                  </Field>
+                  <>
+                    <Field
+                      label="持仓保证金"
+                      hint={
+                        derivedMarginPreview !== null
+                          ? `单位 ${unit}；留空按 ${form.leverage || "—"}x 自动（${unit === "BTC" ? fmtBtc(derivedMarginPreview) : fmtUsd(derivedMarginPreview)} ${unit}），可直接抄交易所「保证金」`
+                          : `单位 ${unit}；留空按杠杆自动，可直接抄交易所「保证金」`
+                      }
+                    >
+                      <NumberInput
+                        value={form.margin}
+                        onChange={(margin) => {
+                          patch({ margin });
+                          setCalibrationMsg("");
+                        }}
+                        suffix={unit}
+                        min={0}
+                        placeholder={
+                          derivedMarginPreview !== null
+                            ? unit === "BTC"
+                              ? fmtBtc(derivedMarginPreview)
+                              : fmtUsd(derivedMarginPreview)
+                            : undefined
+                        }
+                      />
+                    </Field>
+
+                    <details className="rounded border border-line/70 bg-panel-2/30 px-2 py-1.5">
+                      <summary className="cursor-pointer select-none text-[11px] text-muted">
+                        用交易所强平价校准保证金
+                      </summary>
+                      <div className="mt-2 space-y-2">
+                        <p className="text-[10px] leading-snug text-muted">
+                          全仓的强平价包含账户其他抵押，和「保证金」并不一一对应；填入交易所强平价，反推能复现该价位的有效保证金。
+                        </p>
+                        <div className="flex gap-2">
+                          <div className="min-w-0 flex-1">
+                            <NumberInput
+                              value={form.exchangeLiq}
+                              onChange={(exchangeLiq) => patch({ exchangeLiq })}
+                              suffix="USDT"
+                              min={0}
+                              placeholder="如 47826.1"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={calibrateMargin}
+                            className="h-8 shrink-0 rounded border border-accent/60 bg-accent/10 px-2 text-xs text-accent transition-colors hover:bg-accent/20"
+                          >
+                            校准
+                          </button>
+                        </div>
+                        {calibrationMsg && <p className="text-[10px] leading-snug text-muted">{calibrationMsg}</p>}
+                      </div>
+                    </details>
+                  </>
                 )}
               </>
             )}
@@ -520,6 +656,23 @@ export default function PositionManager() {
                 <NumberInput value={form.feeRate} onChange={(feeRate) => patch({ feeRate })} suffix="%" min={0} />
               </Field>
             )}
+
+            <details className="rounded border border-line/70 bg-panel-2/30 px-2 py-1.5">
+              <summary className="cursor-pointer select-none text-[11px] text-muted">怎么从交易所抄数？</summary>
+              <ul className="mt-2 space-y-1 text-[10px] leading-snug text-muted">
+                <li>· 开仓价格 → 开仓均价；标记价格 → 当前价格。</li>
+                <li>
+                  · 数量：币本位交易所的「数量(BTC)」按标记价折算，和开仓时的 BTC 数量不同；建议切到 USDT
+                  按名义价值填。
+                </li>
+                <li>
+                  · 保证金 → 持仓保证金（单位随资产：U本位 USDT、币本位 BTC）；留空则按名义价值 / 杠杆自动算。
+                </li>
+                <li>
+                  · 全仓的强平价含账户其他抵押，直接填保证金会显示权益为负；填交易所强平价点「校准」，反推有效保证金。
+                </li>
+              </ul>
+            </details>
           </Section>
 
           <Section title="估算结果">
@@ -668,9 +821,20 @@ export default function PositionManager() {
             ) : (
               <Card
                 title="把强平价推到指定价位"
-                extra={<span className="text-[11px] text-muted">逐仓 {side === "long" ? "多单" : "空单"}</span>}
+                extra={
+                  <span className="text-[11px] text-muted">
+                    {Math.abs(estimate.margin - estimate.initialMargin) > (isInverse ? 1e-8 : 0.01)
+                      ? "逐仓口径 · 按有效保证金"
+                      : `逐仓 ${side === "long" ? "多单" : "空单"}`}
+                  </span>
+                }
               >
                 <div className="space-y-3 p-4">
+                  {estimate.equity <= 0 && (
+                    <div className="rounded-md border border-accent/40 bg-accent/5 px-3 py-2 text-[11px] leading-relaxed text-accent">
+                      当前权益已 ≤ 0：全仓仓位通常由账户其他余额支撑，逐仓口径会判定已击穿。可在左侧「用交易所强平价校准保证金」反推有效保证金。
+                    </div>
+                  )}
                   <Field
                     label="目标强平价"
                     hint={
@@ -790,7 +954,7 @@ export default function PositionManager() {
                       onClick={applyTopUp}
                       className="h-8 w-full rounded border border-accent/60 bg-accent/10 text-xs text-accent transition-colors hover:bg-accent/20"
                     >
-                      计入已追加保证金
+                      计入持仓保证金
                     </button>
                   )}
 
@@ -866,7 +1030,7 @@ export default function PositionManager() {
 
           <Card
             title="三类资产对比"
-            extra={<span className="text-xs text-muted">同一价格 / 数量 / 杠杆，不含已追加保证金</span>}
+            extra={<span className="text-xs text-muted">同一价格 / 数量 / 杠杆，保证金按杠杆推导</span>}
           >
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
@@ -928,12 +1092,50 @@ export default function PositionManager() {
               <li>· U本位按 USDT 计价与结算，名义价值 = 价格 × BTC 数量；币本位 1 张 = 1 美元面值，保证金与盈亏以 BTC 计。</li>
               <li>· 强平价按逐仓「权益 = 维持保证金」求解：U本位多单 P = (开仓价×数量 − 保证金) / (数量×(1 − 维持保证金率))，其余方向与币本位按同一原理推导。</li>
               <li>· 未计手续费、资金费与维持保证金档位对强平价的影响，实际强平价会略早于计算值；手续费按单边 Taker 费率，开仓与预估平仓各收一次。</li>
-              <li>· 已有仓位中，当前保证金 = 初始保证金（名义价值 / 杠杆，币本位以 BTC 计）+ 已追加保证金；修改「已追加」或点击「计入已追加保证金」可模拟补仓后的强平价。</li>
+              <li>· 已有仓位可直接填交易所「保证金」（U本位 USDT、币本位 BTC）；留空则按「名义价值 / 杠杆」推导，点击「计入持仓保证金」可模拟补仓效果。</li>
+              <li>· 本页按逐仓计算强平价；交易所全仓的强平价还取决于账户全部权益，可用「用交易所强平价校准保证金」反推出包含其他抵押的有效保证金。</li>
             </ul>
           </Card>
         </>
       )}
     </SimulatorLayout>
+  );
+}
+
+function QtyField({
+  label,
+  value,
+  unit,
+  onChange,
+  onUnitChange,
+}: {
+  label: string;
+  value: string;
+  unit: QtyUnit;
+  onChange: (value: string) => void;
+  onUnitChange: (unit: QtyUnit) => void;
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs text-muted">{label}</span>
+        <div className="flex rounded border border-line p-0.5" role="group" aria-label="数量单位">
+          {(["btc", "usd"] as QtyUnit[]).map((option) => (
+            <button
+              key={option}
+              type="button"
+              onClick={() => onUnitChange(option)}
+              className={`rounded-sm px-1.5 py-0.5 text-[10px] transition-colors ${
+                unit === option ? "bg-line text-fg" : "text-muted hover:text-fg"
+              }`}
+            >
+              {option === "btc" ? "BTC" : "USDT"}
+            </button>
+          ))}
+        </div>
+      </div>
+      <NumberInput value={value} onChange={onChange} suffix={unit === "btc" ? "BTC" : "USDT"} min={0} />
+    </div>
   );
 }
 
