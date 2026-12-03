@@ -27,6 +27,7 @@ export const NAV_THEMES: NavTheme[] = [
       { href: "/dca", label: "定投" },
       { href: "/martingale", label: "马丁格尔" },
       { href: "/arbitrage", label: "期现套利" },
+      { href: "/positions", label: "仓位管理" },
       { href: "/replay", label: "K线复盘" },
       { href: "/trend", label: "趋势策略" },
       { href: "/rebalance", label: "组合再平衡" },

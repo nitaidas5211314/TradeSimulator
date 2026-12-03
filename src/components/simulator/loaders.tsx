@@ -39,6 +39,11 @@ export const RebalanceSimulatorLoader = dynamic(() => import("@/components/rebal
   loading: () => <LoadingPlaceholder />,
 });
 
+export const PositionManagerLoader = dynamic(() => import("@/components/position/PositionManager"), {
+  ssr: false,
+  loading: () => <LoadingPlaceholder />,
+});
+
 export const PaperTraderLoader = dynamic(() => import("@/components/paper/PaperTrader"), {
   ssr: false,
   loading: () => <LoadingPlaceholder />,
