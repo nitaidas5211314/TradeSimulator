@@ -3,11 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLiveTicker } from "@/components/paper/useLiveTicker";
+import { FundingFeeCard, defaultFundingForm, fromLocalInput, type FundingForm } from "@/components/position/FundingFeeCard";
 import { RiskChart } from "@/components/position/RiskChart";
 import { parseNum } from "@/components/simulator/costForm";
 import { SimulatorLayout } from "@/components/simulator/SimulatorLayout";
 import { Card, Field, NumberInput, Section, Segmented, SmallButton } from "@/components/ui/controls";
-import { fmtPct, fmtPrice, fmtTime, fmtUsd, pnlClass, roundPrice } from "@/lib/format";
+import { fmtBtc, fmtBtcSigned, fmtPct, fmtPrice, fmtTime, fmtUsd, pnlClass, roundPrice } from "@/lib/format";
 import {
   ASSET_CLASS_LABEL,
   computePosition,
@@ -77,16 +78,6 @@ const ASSET_TABS: { value: AssetClass; label: string; hint: string }[] = [
 const LEVERAGE_PRESETS = [1, 3, 5, 10, 20, 50, 100];
 const FEE_PRESETS = ["0.02", "0.05", "0.1"];
 
-const fmtBtc = (v: number) => v.toLocaleString("en-US", { maximumFractionDigits: 6 });
-
-/** 带符号的 BTC 盈亏，先按显示精度取整避免出现 "-0" */
-const fmtBtcSigned = (v: number) => {
-  const rounded = Number(v.toFixed(6));
-  const text = fmtBtc(Math.abs(rounded));
-  if (rounded < 0) return `-${text}`;
-  return rounded > 0 ? `+${text}` : text;
-};
-
 const riskTextClass = (level: RiskLevel | null) =>
   level === "danger" ? "text-down" : level === "watch" ? "text-accent" : "text-fg";
 
@@ -103,6 +94,7 @@ interface ImportedState {
   side: PositionSide;
   form: Form;
   tranches: ImportedTranche[];
+  funding?: FundingForm;
 }
 
 const FORM_LABELS: Record<string, string> = {
@@ -233,7 +225,29 @@ function parseImportPayload(raw: string): { state: ImportedState } | { error: st
     }
   }
 
-  return { state: { asset, mode, side, form, tranches } };
+  let funding: FundingForm | undefined;
+  if (data.funding !== undefined) {
+    if (!data.funding || typeof data.funding !== "object" || Array.isArray(data.funding)) {
+      return { error: "funding 须为对象" };
+    }
+    const source = data.funding as Record<string, unknown>;
+    const base = defaultFundingForm();
+    const next: FundingForm = { ...base };
+    for (const key of ["entry", "exit", "rate", "interval", "price"] as const) {
+      const value = source[key];
+      if (value === undefined) continue;
+      if (typeof value !== "string" && typeof value !== "number") {
+        return { error: `资金费字段「${key}」类型不正确` };
+      }
+      next[key] = String(value);
+    }
+    if (!Number.isFinite(fromLocalInput(next.entry)) || !Number.isFinite(fromLocalInput(next.exit))) {
+      return { error: "资金费的开仓 / 平仓时间格式不正确" };
+    }
+    funding = next;
+  }
+
+  return { state: { asset, mode, side, form, tranches, funding } };
 }
 
 export default function PositionManager() {
@@ -247,6 +261,8 @@ export default function PositionManager() {
   const [pnlUnit, setPnlUnit] = useState<"usd" | "btc">("usd");
   // 币本位分批补保证金：每行一笔「买入价 + 投入 USDT」
   const trancheSeq = useRef(3);
+  // 币本位资金费：开仓与计划平仓时间、单期费率、结算周期与结算价假设
+  const [funding, setFunding] = useState<FundingForm>(() => defaultFundingForm());
   const [tranches, setTranches] = useState<TrancheForm[]>([
     { id: 1, price: "", usdt: "" },
     { id: 2, price: "", usdt: "" },
@@ -330,12 +346,13 @@ export default function PositionManager() {
             side,
             form,
             tranches: tranches.map(({ price, usdt }) => ({ price, usdt })),
+            funding,
           },
         },
         null,
         2,
       ),
-    [asset, mode, side, form, tranches, positionSummary],
+    [asset, mode, side, form, tranches, funding, positionSummary],
   );
 
   const markPrice = mode === "existing" && Number.isFinite(input.markPrice) ? input.markPrice : input.entryPrice;
@@ -721,6 +738,7 @@ export default function PositionManager() {
     setMode(next.mode);
     setSide(next.side);
     setForm(next.form);
+    if (next.funding) setFunding(next.funding);
     const rows = next.tranches.length ? next.tranches : [{ price: "", usdt: "" }];
     setTranches(
       rows.map((row) => {
@@ -1426,6 +1444,10 @@ export default function PositionManager() {
             </Card>
           )}
 
+          {isInverse && estimate && (
+            <FundingFeeCard estimate={estimate} value={funding} onChange={(next) => setFunding((f) => ({ ...f, ...next }))} />
+          )}
+
           <div className="grid gap-4 xl:grid-cols-2">
             <Card title="计算明细" extra={<span className="text-xs text-muted">{isSpot ? "现货" : "逐仓"}</span>}>
               <dl className="grid grid-cols-1 gap-x-6 gap-y-2 px-4 py-3 text-xs sm:grid-cols-2">
@@ -1555,6 +1577,7 @@ export default function PositionManager() {
               <li>· 已有仓位可直接填交易所「保证金」（U本位 USDT、币本位 BTC）；留空则按「名义价值 / 杠杆」推导，点击「计入持仓保证金」可模拟补仓效果。</li>
               <li>· 本页按逐仓计算强平价；交易所全仓的强平价还取决于账户全部权益，可用「用交易所强平价校准保证金」反推出包含其他抵押的有效保证金。</li>
               <li>· 分批补保证金按每笔「投入 USDT ÷ 买入价」买入 BTC 计入保证金；买入价越过该笔补前强平价时，价格到不了买点就会先强平。</li>
+              <li>· 资金费按 UTC 整点对齐逐期结算（8 小时周期为 00:00 / 08:00 / 16:00），每期 = 张数 × 费率 ÷ 结算价；只补保证金不改张数时每期金额不变，实际费率与结算价以交易所公示为准。</li>
             </ul>
           </Card>
         </>

@@ -3,6 +3,7 @@ import {
   computePosition,
   liquidationPriceOf,
   marginForLiquidation,
+  planFundingFees,
   planMarginTranches,
   topUpToLiquidation,
   validatePositionInput,
@@ -271,5 +272,115 @@ describe("分批补保证金（币本位）", () => {
     expect(plan.requiredMargin).toBeNull();
     expect(plan.gapBtc).toBeNull();
     expect(plan.gapUsd).toBeNull();
+  });
+});
+
+describe("币本位资金费", () => {
+  const HOUR = 3_600_000;
+  const entry = Date.UTC(2026, 0, 1, 5, 30); // 05:30 UTC，第一次结算在 08:00
+  const fundingBase = {
+    side: "long" as const,
+    notional: 60000, // 张数 = 美元面值
+    rate: 0.0001, // 0.01%
+    intervalHours: 8,
+    entryTime: entry,
+    exitTime: entry + 48 * HOUR,
+    now: entry,
+    price: 60000,
+    margin: 0.01,
+  };
+
+  it("按 UTC 整点对齐逐期展开并区分已结算 / 待结算", () => {
+    const plan = planFundingFees({ ...fundingBase, now: entry + 30 * HOUR })!;
+
+    // 48 小时内跨越 08:00 / 16:00 / 24:00 / 32:00 / 40:00 / 48:00 共 6 期
+    expect(plan.count).toBe(6);
+    expect(plan.rows[0].time).toBe(Date.UTC(2026, 0, 1, 8));
+    expect(plan.rows[1].time).toBe(Date.UTC(2026, 0, 1, 16));
+    expect(plan.rows.every((row) => (row.time / (8 * HOUR)) % 1 === 0)).toBe(true);
+
+    // now = 开仓 + 30h，已结算 08:00 / 16:00 / 24:00 与次日 08:00（开仓 + 26.5h）
+    expect(plan.settledCount).toBe(4);
+    expect(plan.pendingCount).toBe(2);
+    expect(plan.rows[3].settled).toBe(true);
+    expect(plan.rows[4].settled).toBe(false);
+  });
+
+  it("每期资金费 = 张数 × 费率 ÷ 结算价，多单在正费率下支出", () => {
+    const plan = planFundingFees(fundingBase)!;
+    const perPeriod = (60000 * 0.0001) / 60000; // 0.0001 BTC
+    expect(plan.perPeriodBtc).toBeCloseTo(-perPeriod, 10);
+    expect(plan.rows[0].feeBtc).toBeCloseTo(-perPeriod, 10);
+    expect(plan.totalBtc).toBeCloseTo(-perPeriod * 6, 10);
+    expect(plan.totalUsd).toBeCloseTo(plan.totalBtc * 60000, 6);
+    expect(plan.rows[5].cumulativeBtc).toBeCloseTo(-perPeriod * 6, 10);
+    expect(plan.settledBtc + plan.pendingBtc).toBeCloseTo(plan.totalBtc, 12);
+  });
+
+  it("空单在正费率下收取，负费率则多单收取", () => {
+    const short = planFundingFees({ ...fundingBase, side: "short" })!;
+    expect(short.perPeriodBtc).toBeCloseTo(0.0001, 10);
+
+    const negative = planFundingFees({ ...fundingBase, rate: -0.0001 })!;
+    expect(negative.perPeriodBtc).toBeCloseTo(0.0001, 10);
+    expect(negative.totalBtc).toBeGreaterThan(0);
+  });
+
+  it("每日与年化占用、占保证金比例", () => {
+    const plan = planFundingFees(fundingBase)!;
+    // 8h 周期，每期 0.0001 BTC，支出为负
+    expect(plan.perDayBtc).toBeCloseTo(-0.0003, 10);
+    expect(plan.annualizedRoe).toBeCloseTo((-0.0003 * 365) / 0.01, 8);
+    expect(plan.marginRatio).toBeCloseTo(-0.0006 / 0.01, 8);
+  });
+
+  it("平仓时间早于第一次结算时没有资金费", () => {
+    const plan = planFundingFees({ ...fundingBase, exitTime: entry + 2 * HOUR })!;
+    expect(plan.count).toBe(0);
+    expect(plan.totalBtc).toBe(0);
+    expect(plan.rows).toHaveLength(0);
+  });
+
+  it("有交易所记录时按当期费率与标记价结算，未来期间沿用最近费率", () => {
+    const plan = planFundingFees({
+      ...fundingBase,
+      now: entry + 20 * HOUR,
+      rates: [
+        { time: Date.UTC(2026, 0, 1, 8), rate: 0.0002, markPrice: 61000 },
+        { time: Date.UTC(2026, 0, 1, 16), rate: -0.0001, markPrice: 59000 },
+      ],
+    })!;
+
+    // 前两期用交易所记录：BTC 折算价分别是 61000 / 59000
+    expect(plan.matchedCount).toBe(2);
+    expect(plan.rows[0].fromMarket).toBe(true);
+    expect(plan.rows[0].rate).toBeCloseTo(0.0002, 10);
+    expect(plan.rows[0].price).toBe(61000);
+    expect(plan.rows[0].feeBtc).toBeCloseTo(-(60000 * 0.0002) / 61000, 10);
+
+    expect(plan.rows[1].rate).toBeCloseTo(-0.0001, 10);
+    expect(plan.rows[1].feeBtc).toBeCloseTo((60000 * 0.0001) / 59000, 10);
+
+    // 第三期（次日 00:00）无记录：沿用最近一期费率，价格回到假设值
+    expect(plan.rows[2].fromMarket).toBe(false);
+    expect(plan.rows[2].rate).toBeCloseTo(-0.0001, 10);
+    expect(plan.rows[2].price).toBe(60000);
+  });
+
+  it("记录时间与整点偏差超过 30 分钟时不匹配", () => {
+    const plan = planFundingFees({
+      ...fundingBase,
+      now: entry + 48 * HOUR,
+      rates: [{ time: Date.UTC(2026, 0, 1, 9), rate: 0.0005, markPrice: 60000 }],
+    })!;
+    expect(plan.matchedCount).toBe(0);
+    expect(plan.rows[0].rate).toBeCloseTo(0.0001, 10);
+  });
+
+  it("参数非法时返回 null", () => {
+    expect(planFundingFees({ ...fundingBase, price: 0 })).toBeNull();
+    expect(planFundingFees({ ...fundingBase, intervalHours: 0 })).toBeNull();
+    expect(planFundingFees({ ...fundingBase, exitTime: entry })).toBeNull();
+    expect(planFundingFees({ ...fundingBase, notional: Number.NaN })).toBeNull();
   });
 });

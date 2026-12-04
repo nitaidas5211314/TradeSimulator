@@ -39,6 +39,19 @@ export function fmtUsd(value: number, signed = false): string {
   return signed && rounded > 0 ? `+${text}` : text;
 }
 
+/** 币数量（如 BTC），最多 6 位小数 */
+export function fmtBtc(value: number): string {
+  return value.toLocaleString("en-US", { maximumFractionDigits: 6 });
+}
+
+/** 带符号的币数量，先按显示精度取整，避免出现 "-0" */
+export function fmtBtcSigned(value: number): string {
+  const rounded = Number(value.toFixed(6));
+  const text = fmtBtc(Math.abs(rounded));
+  if (rounded < 0) return `-${text}`;
+  return rounded > 0 ? `+${text}` : text;
+}
+
 export function fmtPct(ratio: number | null, signed = true, digits = 2): string {
   if (ratio === null || !Number.isFinite(ratio)) return "—";
   const text = `${(Math.abs(ratio) * 100).toFixed(digits)}%`;

@@ -526,3 +526,201 @@ export function planMarginTranches(input: {
     targetFeasible,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 币本位资金费：持仓期间按固定周期结算，每期以 BTC 结算
+//
+// 结算时点按 UTC 整点对齐（8 小时周期为 00:00 / 08:00 / 16:00），
+// 每期资金费 = 张数（美元面值）× 费率 ÷ 结算价，即 (名义价值 × 费率) / 价格 个 BTC。
+// 未追加开仓时名义价值不变，所以每期金额只随费率与结算价变化：
+// - 传入交易所资金费记录时，按记录里的费率与标记价逐期结算（已发生的期间即真实账单口径）
+// - 没有记录的期间（未来）沿用最近一期费率，按结算价假设折算
+// 正费率时多单支付、空单收取，因此现金流以「正数=收入、负数=支出」返回。
+// ---------------------------------------------------------------------------
+
+const HOUR_MS = 3_600_000;
+
+/** 单次结算的资金费最多展开多少期，避免 1h 周期 + 超长时间跨度把表格撑爆 */
+export const MAX_FUNDING_ROWS = 500;
+
+/** 结算点与交易所记录时间的最大匹配偏差 */
+const FUNDING_MATCH_MS = 30 * 60 * 1000;
+
+/** 交易所资金费记录，rate 为小数（0.0001 = 0.01%） */
+export interface FundingRatePoint {
+  time: number;
+  rate: number;
+  /** 该期结算用的标记价，缺失时回落到结算价假设 */
+  markPrice?: number | null;
+}
+
+export interface FundingFeeRow {
+  /** 期序号，从开仓后的第一次结算开始 */
+  index: number;
+  /** 结算时间（毫秒，UTC 整点对齐） */
+  time: number;
+  /** 结算时间是否已过（≤ now） */
+  settled: boolean;
+  rate: number;
+  /** 本期折算资金费所用的价格 */
+  price: number;
+  /** 费率是否来自交易所记录；false 表示沿用最近一期或固定费率估算 */
+  fromMarket: boolean;
+  /** 本期资金费，BTC；正数=收入，负数=支出 */
+  feeBtc: number;
+  /** 截至本期的累计资金费，BTC */
+  cumulativeBtc: number;
+}
+
+export interface FundingFeePlan {
+  rows: FundingFeeRow[];
+  /** 开仓到计划平仓之间跨越的结算期数 */
+  count: number;
+  settledCount: number;
+  pendingCount: number;
+  /** 已结算部分合计（BTC，正数=净收入） */
+  settledBtc: number;
+  /** 待结算（未来）部分合计（BTC） */
+  pendingBtc: number;
+  /** 全部合计（BTC），负数表示净支出 */
+  totalBtc: number;
+  /** 全部合计折合 USDT（按结算价假设） */
+  totalUsd: number;
+  /** 每期资金费，BTC；不同费率下取最近一期的口径 */
+  perPeriodBtc: number;
+  /** 每日资金费，BTC */
+  perDayBtc: number;
+  /** 每日资金费 / 保证金，年化后占保证金的比例 */
+  annualizedRoe: number | null;
+  /** 合计资金费 / 保证金 */
+  marginRatio: number | null;
+  /** 期数是否被 MAX_FUNDING_ROWS 截断 */
+  truncated: boolean;
+  /** 距下一次结算的毫秒数，null 表示已过计划平仓时间 */
+  nextSettlementIn: number | null;
+  /** 有交易所记录匹配到的期数 */
+  matchedCount: number;
+}
+
+export interface FundingFeeInput {
+  side: PositionSide;
+  /** 名义价值（USD）；币本位下等于合约张数 */
+  notional: number;
+  /** 每期资金费率，小数，可为负；没有交易所记录时使用 */
+  rate: number;
+  /** 结算周期，小时（常见 1 / 4 / 8） */
+  intervalHours: number;
+  /** 开仓时间（毫秒） */
+  entryTime: number;
+  /** 计划平仓时间（毫秒） */
+  exitTime: number;
+  /** 当前时间（毫秒），用于区分已结算与待结算 */
+  now: number;
+  /** 结算价假设（USDT），用于把美元面值的资金费折成 BTC */
+  price: number;
+  /** 当前保证金（BTC），用于计算资金费占保证金的比例 */
+  margin?: number;
+  /** 交易所资金费记录，按时间升序；不传即全部按固定费率估算 */
+  rates?: FundingRatePoint[];
+}
+
+export function planFundingFees(input: FundingFeeInput): FundingFeePlan | null {
+  const { side, notional, rate, intervalHours, entryTime, exitTime, now, price } = input;
+  if (!isPositive(notional) || !isPositive(price)) return null;
+  if (!Number.isFinite(rate) || !Number.isFinite(intervalHours) || intervalHours <= 0) return null;
+  if (!Number.isFinite(entryTime) || !Number.isFinite(exitTime) || exitTime <= entryTime) return null;
+
+  const intervalMs = intervalHours * HOUR_MS;
+  const rates = (input.rates ?? [])
+    .filter((point) => Number.isFinite(point.time) && Number.isFinite(point.rate))
+    .sort((a, b) => a.time - b.time);
+
+  // 多单在正费率下支出，所以现金流方向与持仓方向相反
+  const dir = side === "long" ? -1 : 1;
+  const feeOf = (periodRate: number, periodPrice: number) =>
+    isPositive(periodPrice) ? (notional * periodRate * dir) / periodPrice : (notional * periodRate * dir) / price;
+
+  const rows: FundingFeeRow[] = [];
+  let cumulative = 0;
+  let settledCount = 0;
+  let pendingCount = 0;
+  let settledBtc = 0;
+  let pendingBtc = 0;
+  let matchedCount = 0;
+  let truncated = false;
+  let lastRate = rate;
+  let cursorRate = 0;
+
+  // 第一次结算是开仓之后的第一个整点周期，开仓瞬间的结算不算
+  let cursor = Math.floor(entryTime / intervalMs) + 1;
+  for (;;) {
+    const time = cursor * intervalMs;
+    if (time > exitTime) break;
+    if (rows.length >= MAX_FUNDING_ROWS) {
+      truncated = true;
+      break;
+    }
+
+    // 跳过早于本期的记录，指针停在本期附近或之后
+    while (cursorRate < rates.length && rates[cursorRate].time < time - FUNDING_MATCH_MS) cursorRate += 1;
+    const point =
+      cursorRate < rates.length && Math.abs(rates[cursorRate].time - time) <= FUNDING_MATCH_MS
+        ? rates[cursorRate]
+        : undefined;
+    const fromMarket = point !== undefined;
+    const periodRate = point ? point.rate : lastRate;
+    // 有记录的期间用当期标记价，没有记录的期间（未来）用结算价假设
+    const periodPrice = point?.markPrice && isPositive(point.markPrice) ? point.markPrice : price;
+    lastRate = periodRate;
+    if (fromMarket) matchedCount += 1;
+
+    const feeBtc = feeOf(periodRate, periodPrice);
+    const settled = time <= now;
+    cumulative += feeBtc;
+    if (settled) {
+      settledCount += 1;
+      settledBtc += feeBtc;
+    } else {
+      pendingCount += 1;
+      pendingBtc += feeBtc;
+    }
+    rows.push({
+      index: rows.length + 1,
+      time,
+      settled,
+      rate: periodRate,
+      price: periodPrice,
+      fromMarket,
+      feeBtc,
+      cumulativeBtc: cumulative,
+    });
+    cursor += 1;
+  }
+
+  // 每日口径按最后一期（future 用最近费率）折算，避免历史费率回撤时失真
+  const tail = rows.length > 0 ? rows[rows.length - 1] : null;
+  const perPeriodBtc = tail ? tail.feeBtc : feeOf(rate, price);
+  const perDayBtc = perPeriodBtc * (24 / intervalHours);
+  const margin = input.margin !== undefined && isPositive(input.margin) ? input.margin : 0;
+  const totalBtc = settledBtc + pendingBtc;
+  const nextIndex = Math.floor(now / intervalMs) + 1;
+  const nextSettlementIn = nextIndex * intervalMs > exitTime ? null : nextIndex * intervalMs - now;
+
+  return {
+    rows,
+    count: rows.length,
+    settledCount,
+    pendingCount,
+    settledBtc,
+    pendingBtc,
+    totalBtc,
+    totalUsd: totalBtc * price,
+    perPeriodBtc,
+    perDayBtc,
+    annualizedRoe: margin > 0 ? (perDayBtc * 365) / margin : null,
+    marginRatio: margin > 0 ? totalBtc / margin : null,
+    truncated,
+    nextSettlementIn,
+    matchedCount,
+  };
+}
