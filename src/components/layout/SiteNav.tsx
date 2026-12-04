@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-// 两级导航：主题（模拟器 / 模拟盘）+ 主题内的页面
+// 两级导航：主题（模拟器 / 模拟盘 / 仓位管理）+ 主题内的页面
 
 export interface NavLink {
   href: string;
@@ -27,7 +27,6 @@ export const NAV_THEMES: NavTheme[] = [
       { href: "/dca", label: "定投" },
       { href: "/martingale", label: "马丁格尔" },
       { href: "/arbitrage", label: "期现套利" },
-      { href: "/positions", label: "仓位管理" },
       { href: "/replay", label: "K线复盘" },
       { href: "/trend", label: "趋势策略" },
       { href: "/rebalance", label: "组合再平衡" },
@@ -38,6 +37,12 @@ export const NAV_THEMES: NavTheme[] = [
     label: "模拟盘",
     hint: "实时价格 · 多策略对比",
     links: [{ href: "/paper", label: "多策略模拟盘" }],
+  },
+  {
+    id: "positions",
+    label: "仓位管理",
+    hint: "建仓成本 · 强平价与补仓估算",
+    links: [{ href: "/positions", label: "仓位管理" }],
   },
 ];
 

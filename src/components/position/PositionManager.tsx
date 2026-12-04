@@ -79,6 +79,14 @@ const FEE_PRESETS = ["0.02", "0.05", "0.1"];
 
 const fmtBtc = (v: number) => v.toLocaleString("en-US", { maximumFractionDigits: 6 });
 
+/** 带符号的 BTC 盈亏，先按显示精度取整避免出现 "-0" */
+const fmtBtcSigned = (v: number) => {
+  const rounded = Number(v.toFixed(6));
+  const text = fmtBtc(Math.abs(rounded));
+  if (rounded < 0) return `-${text}`;
+  return rounded > 0 ? `+${text}` : text;
+};
+
 const riskTextClass = (level: RiskLevel | null) =>
   level === "danger" ? "text-down" : level === "watch" ? "text-accent" : "text-fg";
 
@@ -235,6 +243,8 @@ export default function PositionManager() {
   const [form, setForm] = useState<Form>(DEFAULT_FORM);
   const [calibrationMsg, setCalibrationMsg] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 币本位浮动盈亏显示单位：USDT 折算 / BTC 数量
+  const [pnlUnit, setPnlUnit] = useState<"usd" | "btc">("usd");
   // 币本位分批补保证金：每行一笔「买入价 + 投入 USDT」
   const trancheSeq = useRef(3);
   const [tranches, setTranches] = useState<TrancheForm[]>([
@@ -297,6 +307,7 @@ export default function PositionManager() {
 
   const isSpot = asset === "spot";
   const isInverse = asset === "inverse";
+  const pnlInBtc = isInverse && pnlUnit === "btc";
   const unit = estimate?.marginUnit ?? "USDT";
   const leverageNum = parseNum(form.leverage);
 
@@ -593,8 +604,14 @@ export default function PositionManager() {
           }
         : {
             label: "浮动盈亏",
-            value: fmtUsd(estimate.unrealizedPnlUsd, true),
-            sub: `ROE ${fmtPct(estimate.roe)}`,
+            value: pnlInBtc
+              ? `${fmtBtcSigned(estimate.unrealizedPnl)} BTC`
+              : fmtUsd(estimate.unrealizedPnlUsd, true),
+            sub: pnlInBtc
+              ? `≈ ${fmtUsd(estimate.unrealizedPnlUsd, true)} USDT · ROE ${fmtPct(estimate.roe)}`
+              : isInverse
+                ? `${fmtBtcSigned(estimate.unrealizedPnl)} BTC · ROE ${fmtPct(estimate.roe)}`
+                : `ROE ${fmtPct(estimate.roe)}`,
             className: pnlClass(estimate.unrealizedPnl),
           },
       {
@@ -610,7 +627,7 @@ export default function PositionManager() {
         className: riskTextClass(estimate.riskLevel),
       },
     ];
-  }, [estimate, isSpot, isInverse]);
+  }, [estimate, isSpot, isInverse, pnlInBtc]);
 
   const tol = unit === "BTC" ? 1e-6 : 0.01;
   const amountText = (v: number) => (unit === "BTC" ? `${fmtBtc(v)} BTC` : `${fmtUsd(v)} USDT`);
@@ -1035,10 +1052,26 @@ export default function PositionManager() {
           <Card
             title="成本与风险概览"
             extra={
-              <span className="text-xs text-muted">
-                {ASSET_CLASS_LABEL[asset]} · {mode === "plan" ? "预估开仓" : "已有仓位"}
-                {!isSpot && ` · ${side === "long" ? "做多" : "做空"} ${estimate.leverage}x`}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted">
+                  {ASSET_CLASS_LABEL[asset]} · {mode === "plan" ? "预估开仓" : "已有仓位"}
+                  {!isSpot && ` · ${side === "long" ? "做多" : "做空"} ${estimate.leverage}x`}
+                </span>
+                {isInverse && (
+                  <>
+                    <span className="text-[11px] text-muted">盈亏单位</span>
+                    <Segmented
+                      size="sm"
+                      value={pnlUnit}
+                      onChange={setPnlUnit}
+                      options={[
+                        { value: "usd", label: "USDT" },
+                        { value: "btc", label: "BTC" },
+                      ]}
+                    />
+                  </>
+                )}
+              </div>
             }
           >
             <div className={`grid grid-cols-2 gap-2 p-3 sm:grid-cols-3 ${isSpot ? "xl:grid-cols-3" : "xl:grid-cols-4"}`}>
@@ -1402,14 +1435,21 @@ export default function PositionManager() {
               </dl>
             </Card>
 
-            <Card title="价格情景" extra={<span className="text-xs text-muted">盈亏折算 USDT · 收益率按{isSpot ? "成本" : "保证金"}</span>}>
+            <Card
+              title="价格情景"
+              extra={
+                <span className="text-xs text-muted">
+                  盈亏折算 {pnlInBtc ? "BTC" : "USDT"} · 收益率按{isSpot ? "成本" : "保证金"}
+                </span>
+              }
+            >
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="text-muted">
                     <tr className="border-b border-line">
                       <th className="px-3 py-2 text-left font-normal">价格</th>
                       <th className="px-3 py-2 text-right font-normal">涨跌</th>
-                      <th className="px-3 py-2 text-right font-normal">浮动盈亏</th>
+                      <th className="px-3 py-2 text-right font-normal">浮动盈亏{pnlInBtc ? "（BTC）" : ""}</th>
                       <th className="px-3 py-2 text-right font-normal">收益率</th>
                       <th className="px-3 py-2 text-right font-normal">{isSpot ? "市值" : "保证金率"}</th>
                     </tr>
@@ -1427,7 +1467,7 @@ export default function PositionManager() {
                           </td>
                           <td className={`num px-3 py-1.5 text-right ${pnlClass(row.change)}`}>{fmtPct(row.change)}</td>
                           <td className={`num px-3 py-1.5 text-right ${pnlClass(row.mtm.unrealizedPnlUsd)}`}>
-                            {fmtUsd(row.mtm.unrealizedPnlUsd, true)}
+                            {pnlInBtc ? fmtBtcSigned(row.mtm.unrealizedPnl) : fmtUsd(row.mtm.unrealizedPnlUsd, true)}
                           </td>
                           <td className={`num px-3 py-1.5 text-right ${pnlClass(row.roe ?? 0)}`}>{fmtPct(row.roe)}</td>
                           <td className="num px-3 py-1.5 text-right">
