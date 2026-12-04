@@ -396,3 +396,133 @@ export function topUpToLiquidation(
     resultingLeverage: requiredUsd > 0 ? estimate.notional / requiredUsd : null,
   };
 }
+
+export interface MarginTrancheInput {
+  /** 买入价（USDT） */
+  price: number;
+  /** 投入的 USDT */
+  usdt: number;
+}
+
+export interface MarginTrancheRow extends MarginTrancheInput {
+  /** 价格与金额均为正数时才计入 */
+  valid: boolean;
+  /** 该笔买到的 BTC */
+  btc: number;
+  cumulativeBtc: number;
+  cumulativeUsdt: number;
+  /** 计入该笔后的保证金（BTC） */
+  marginAfter: number;
+  /** 计入该笔后的强平价 */
+  liquidationAfter: number | null;
+  /** 买入价已越过补前强平价，该笔成交前可能先被强平 */
+  blocked: boolean;
+}
+
+export interface MarginTranchePlan {
+  rows: MarginTrancheRow[];
+  totalBtc: number;
+  totalUsdt: number;
+  /** 按投入金额加权的平均买入价 */
+  averagePrice: number | null;
+  marginAfter: number;
+  liquidationAfter: number | null;
+  /** 目标强平价所需总保证金 */
+  requiredMargin: number | null;
+  /** 距目标还差的 BTC，负数表示富余 */
+  gapBtc: number | null;
+  /** 距目标还差的 USDT，按传入的 markPrice 折算 */
+  gapUsd: number | null;
+  targetFeasible: boolean;
+}
+
+/**
+ * 币本位分批补保证金：按 USDT 金额逐笔买入 BTC 计入保证金，
+ * 逐笔推演强平价，并按目标强平价给出还差多少 BTC / USDT。
+ */
+export function planMarginTranches(input: {
+  side: PositionSide;
+  entryPrice: number;
+  qty: number;
+  /** 当前有效保证金（BTC） */
+  baseMargin: number;
+  maintenanceMarginRate: number;
+  targetPrice: number;
+  /** 用于把 BTC 缺口折算成 USDT */
+  markPrice: number;
+  tranches: MarginTrancheInput[];
+}): MarginTranchePlan {
+  const { side, entryPrice, qty, baseMargin, maintenanceMarginRate, targetPrice, markPrice, tranches } = input;
+
+  let cumulativeBtc = 0;
+  let cumulativeUsdt = 0;
+
+  const rows = tranches.map((tranche) => {
+    const valid = isPositive(tranche.price) && isPositive(tranche.usdt);
+    const btc = valid ? tranche.usdt / tranche.price : 0;
+    // 该笔成交前的强平价：若买入价已经越过它，价格到不了这个买点就先强平
+    const before = liquidationPriceOf(
+      "inverse",
+      side,
+      entryPrice,
+      qty,
+      baseMargin + cumulativeBtc,
+      maintenanceMarginRate,
+    );
+    const blocked =
+      valid && before !== null && (side === "long" ? tranche.price <= before : tranche.price >= before);
+
+    cumulativeBtc += btc;
+    cumulativeUsdt += valid ? tranche.usdt : 0;
+    const marginAfter = baseMargin + cumulativeBtc;
+
+    return {
+      ...tranche,
+      valid,
+      btc,
+      cumulativeBtc,
+      cumulativeUsdt,
+      marginAfter,
+      liquidationAfter: liquidationPriceOf(
+        "inverse",
+        side,
+        entryPrice,
+        qty,
+        marginAfter,
+        maintenanceMarginRate,
+      ),
+      blocked,
+    };
+  });
+
+  const marginAfter = baseMargin + cumulativeBtc;
+  const targetFeasible =
+    isPositive(targetPrice) && (side === "long" ? targetPrice < entryPrice : targetPrice > entryPrice);
+  const requiredRaw = targetFeasible
+    ? marginForLiquidation("inverse", side, entryPrice, qty, targetPrice, maintenanceMarginRate)
+    : null;
+  const requiredMargin =
+    requiredRaw !== null && Number.isFinite(requiredRaw) ? Math.max(requiredRaw, 0) : null;
+  const gapBtc = requiredMargin !== null ? requiredMargin - marginAfter : null;
+  const gapUsd = gapBtc !== null && isPositive(markPrice) ? gapBtc * markPrice : null;
+
+  return {
+    rows,
+    totalBtc: cumulativeBtc,
+    totalUsdt: cumulativeUsdt,
+    averagePrice: cumulativeBtc > 0 ? cumulativeUsdt / cumulativeBtc : null,
+    marginAfter,
+    liquidationAfter: liquidationPriceOf(
+      "inverse",
+      side,
+      entryPrice,
+      qty,
+      marginAfter,
+      maintenanceMarginRate,
+    ),
+    requiredMargin,
+    gapBtc,
+    gapUsd,
+    targetFeasible,
+  };
+}

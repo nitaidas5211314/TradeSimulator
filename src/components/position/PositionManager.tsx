@@ -13,6 +13,7 @@ import {
   computePosition,
   initialMarginOf,
   marginForLiquidation,
+  planMarginTranches,
   positionValueAt,
   topUpToLiquidation,
   validatePositionInput,
@@ -46,6 +47,14 @@ interface Form {
   target: string;
 }
 
+interface TrancheForm {
+  id: number;
+  price: string;
+  usdt: string;
+}
+
+const MAX_TRANCHES = 8;
+
 const DEFAULT_FORM: Form = {
   entryPrice: "65000",
   qty: "0.1",
@@ -75,11 +84,17 @@ const riskTextClass = (level: RiskLevel | null) =>
 
 const ratioText = (v: number | null) => (v === null ? "—" : Number.isFinite(v) ? fmtPct(v, false) : "已击穿");
 
+interface ImportedTranche {
+  price: string;
+  usdt: string;
+}
+
 interface ImportedState {
   asset: AssetClass;
   mode: PositionMode;
   side: PositionSide;
   form: Form;
+  tranches: ImportedTranche[];
 }
 
 const FORM_LABELS: Record<string, string> = {
@@ -188,7 +203,29 @@ function parseImportPayload(raw: string): { state: ImportedState } | { error: st
     }
   }
 
-  return { state: { asset, mode, side, form } };
+  const tranches: ImportedTranche[] = [];
+  if (data.tranches !== undefined) {
+    if (!Array.isArray(data.tranches)) return { error: "tranches 须为数组" };
+    if (data.tranches.length > MAX_TRANCHES) return { error: `tranches 最多 ${MAX_TRANCHES} 笔` };
+    for (const item of data.tranches) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return { error: "tranches 每笔须为对象" };
+      }
+      const row = item as Record<string, unknown>;
+      for (const key of ["price", "usdt"] as const) {
+        const value = row[key];
+        if (value !== undefined && typeof value !== "string" && typeof value !== "number") {
+          return { error: `分批字段「${key}」类型不正确` };
+        }
+      }
+      tranches.push({
+        price: row.price === undefined ? "" : String(row.price),
+        usdt: row.usdt === undefined ? "" : String(row.usdt),
+      });
+    }
+  }
+
+  return { state: { asset, mode, side, form, tranches } };
 }
 
 export default function PositionManager() {
@@ -198,6 +235,13 @@ export default function PositionManager() {
   const [form, setForm] = useState<Form>(DEFAULT_FORM);
   const [calibrationMsg, setCalibrationMsg] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 币本位分批补保证金：每行一笔「买入价 + 投入 USDT」
+  const trancheSeq = useRef(3);
+  const [tranches, setTranches] = useState<TrancheForm[]>([
+    { id: 1, price: "", usdt: "" },
+    { id: 2, price: "", usdt: "" },
+    { id: 3, price: "", usdt: "" },
+  ]);
 
   const patch = (next: Partial<Form>) => setForm((f) => ({ ...f, ...next }));
 
@@ -269,12 +313,18 @@ export default function PositionManager() {
           version: 1,
           exportedAt: new Date().toISOString(),
           summary: positionSummary,
-          data: { asset, mode, side, form },
+          data: {
+            asset,
+            mode,
+            side,
+            form,
+            tranches: tranches.map(({ price, usdt }) => ({ price, usdt })),
+          },
         },
         null,
         2,
       ),
-    [asset, mode, side, form, positionSummary],
+    [asset, mode, side, form, tranches, positionSummary],
   );
 
   const markPrice = mode === "existing" && Number.isFinite(input.markPrice) ? input.markPrice : input.entryPrice;
@@ -300,6 +350,21 @@ export default function PositionManager() {
     () => (estimate ? topUpToLiquidation(estimate, target, input.maintenanceMarginRate) : null),
     [estimate, target, input.maintenanceMarginRate],
   );
+
+  // 分批补保证金只在币本位「已有仓位」下有意义：买 BTC 充保证金
+  const tranchePlan = useMemo(() => {
+    if (!estimate || asset !== "inverse") return null;
+    return planMarginTranches({
+      side,
+      entryPrice: estimate.entryPrice,
+      qty: estimate.qty,
+      baseMargin: estimate.margin,
+      maintenanceMarginRate: estimate.maintenanceMarginRate,
+      targetPrice: target,
+      markPrice: estimate.markPrice,
+      tranches: tranches.map((row) => ({ price: parseNum(row.price), usdt: parseNum(row.usdt) })),
+    });
+  }, [estimate, asset, side, target, tranches]);
 
   const comparison = useMemo(
     () =>
@@ -551,6 +616,32 @@ export default function PositionManager() {
   const amountText = (v: number) => (unit === "BTC" ? `${fmtBtc(v)} BTC` : `${fmtUsd(v)} USDT`);
   const formatMargin = (v: number) => String(unit === "BTC" ? Number(v.toFixed(6)) : Number(v.toFixed(2)));
 
+  const patchTranche = (id: number, next: Partial<TrancheForm>) =>
+    setTranches((rows) => rows.map((row) => (row.id === id ? { ...row, ...next } : row)));
+
+  const addTranche = () => {
+    if (tranches.length >= MAX_TRANCHES) return;
+    trancheSeq.current += 1;
+    setTranches((rows) => [...rows, { id: trancheSeq.current, price: "", usdt: "" }]);
+  };
+
+  const removeTranche = (id: number) =>
+    setTranches((rows) => (rows.length > 1 ? rows.filter((row) => row.id !== id) : rows));
+
+  // 把分批买入的 BTC 一次性计入保证金，随后清空分批，避免重复计算
+  const applyTranches = () => {
+    if (!estimate || !tranchePlan || tranchePlan.totalBtc <= 0) return;
+    const next = estimate.margin + tranchePlan.totalBtc;
+    patch({ margin: formatMargin(next) });
+    setCalibrationMsg(
+      `已把分批买入的 ${fmtBtc(tranchePlan.totalBtc)} BTC 计入保证金；补后强平价 ${
+        tranchePlan.liquidationAfter ? `${fmtPrice(tranchePlan.liquidationAfter)} USDT` : "无法形成"
+      }`,
+    );
+    trancheSeq.current += 1;
+    setTranches([{ id: trancheSeq.current, price: "", usdt: "" }]);
+  };
+
   const applyTopUp = () => {
     if (!estimate || !topUp || topUp.delta <= 0) return;
     const next = estimate.margin + topUp.delta;
@@ -613,6 +704,13 @@ export default function PositionManager() {
     setMode(next.mode);
     setSide(next.side);
     setForm(next.form);
+    const rows = next.tranches.length ? next.tranches : [{ price: "", usdt: "" }];
+    setTranches(
+      rows.map((row) => {
+        trancheSeq.current += 1;
+        return { id: trancheSeq.current, ...row };
+      }),
+    );
     // 导入值是用户明确给定的，阻止实时价首次回填覆盖
     seeded.current = true;
     setCalibrationMsg("");
@@ -1147,6 +1245,153 @@ export default function PositionManager() {
             )}
           </div>
 
+          {isInverse && mode === "existing" && tranchePlan && (
+            <Card
+              title="分批补保证金"
+              extra={<span className="text-[11px] text-muted">USDT 买入 BTC · 逐笔推演强平价</span>}
+            >
+              <div className="grid gap-4 p-4 xl:grid-cols-[minmax(0,1fr)_300px]">
+                <div className="space-y-2">
+                  <p className="text-[11px] leading-relaxed text-muted">
+                    每行填「买入价 + 投入 USDT」，按该价买入 BTC 后计入保证金并重算强平价；上方补仓金额仍按当前保证金计。
+                  </p>
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[720px] text-xs">
+                      <thead className="text-muted">
+                        <tr className="border-b border-line">
+                          <th className="px-2 py-1.5 text-left font-normal">#</th>
+                          <th className="px-2 py-1.5 text-left font-normal">买入价</th>
+                          <th className="px-2 py-1.5 text-left font-normal">投入</th>
+                          <th className="px-2 py-1.5 text-right font-normal">得到 BTC</th>
+                          <th className="px-2 py-1.5 text-right font-normal">补后保证金</th>
+                          <th className="px-2 py-1.5 text-right font-normal">补后强平价</th>
+                          <th className="w-8 px-1 py-1.5" />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tranchePlan.rows.map((row, index) => {
+                          const formRow = tranches[index];
+                          return (
+                            <tr key={formRow.id} className="border-b border-line/60 last:border-0">
+                              <td className="px-2 py-1.5 text-muted">{index + 1}</td>
+                              <td className="px-2 py-1.5">
+                                <NumberInput
+                                  value={formRow.price}
+                                  onChange={(value) => patchTranche(formRow.id, { price: value })}
+                                  min={0}
+                                  placeholder="50000"
+                                />
+                              </td>
+                              <td className="px-2 py-1.5">
+                                <NumberInput
+                                  value={formRow.usdt}
+                                  onChange={(value) => patchTranche(formRow.id, { usdt: value })}
+                                  min={0}
+                                  placeholder="5000"
+                                />
+                              </td>
+                              <td className="num px-2 py-1.5 text-right">{row.valid ? fmtBtc(row.btc) : "—"}</td>
+                              <td className="num whitespace-nowrap px-2 py-1.5 text-right">
+                                {fmtBtc(row.marginAfter)} <span className="text-[10px] text-muted">BTC</span>
+                              </td>
+                              <td className={`num px-2 py-1.5 text-right ${row.blocked ? "text-down" : ""}`}>
+                                {row.liquidationAfter ? fmtPrice(row.liquidationAfter) : "—"}
+                                {row.blocked && <div className="text-[10px]">先于成交强平</div>}
+                              </td>
+                              <td className="w-8 py-1.5 pl-4 pr-1 text-right">
+                                <button
+                                  type="button"
+                                  aria-label={`删除第 ${index + 1} 笔`}
+                                  onClick={() => removeTranche(formRow.id)}
+                                  disabled={tranches.length === 1}
+                                  className="text-muted/60 transition-colors hover:text-down disabled:opacity-30"
+                                >
+                                  ×
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={addTranche}
+                      disabled={tranches.length >= MAX_TRANCHES}
+                      className="rounded border border-line px-2.5 py-1 text-[11px] text-muted transition-colors hover:border-accent hover:text-accent disabled:opacity-40"
+                    >
+                      ＋ 添加一笔
+                    </button>
+                    <span className="text-[10px] text-muted">
+                      最多 {MAX_TRANCHES} 笔；买入价越过补前强平价时，该笔会先触发强平
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-2 rounded-md border border-line bg-panel-2/40 p-3">
+                  <div className="text-xs font-medium">补后汇总</div>
+                  <dl className="space-y-1.5 text-xs">
+                    <SummaryRow label="合计投入" value={`${fmtUsd(tranchePlan.totalUsdt)} USDT`} />
+                    <SummaryRow label="买到 BTC" value={`${fmtBtc(tranchePlan.totalBtc)} BTC`} />
+                    <SummaryRow
+                      label="平均买入价"
+                      value={tranchePlan.averagePrice ? `${fmtPrice(tranchePlan.averagePrice)} USDT` : "—"}
+                    />
+                    <SummaryRow label="补后保证金" value={`${fmtBtc(tranchePlan.marginAfter)} BTC`} />
+                    <SummaryRow
+                      label="补后强平价"
+                      value={tranchePlan.liquidationAfter ? `${fmtPrice(tranchePlan.liquidationAfter)} USDT` : "—"}
+                    />
+                  </dl>
+                  <div className="border-t border-line pt-2">
+                    <div className="text-[11px] text-muted">
+                      目标强平价 {fmtPrice(target)} USDT
+                      {form.target.trim() === "" && <span className="text-muted/70"> · 默认</span>}
+                    </div>
+                    {tranchePlan.gapBtc === null ? (
+                      <div className="mt-1 text-xs text-muted">
+                        {tranchePlan.targetFeasible
+                          ? "填目标价后显示缺口"
+                          : `目标价需${side === "long" ? "低于" : "高于"}开仓价`}
+                      </div>
+                    ) : tranchePlan.gapBtc > 0 ? (
+                      <>
+                        <div className="num mt-1 text-lg font-semibold text-down">
+                          还差 {fmtBtc(tranchePlan.gapBtc)} BTC
+                        </div>
+                        <div className="text-[11px] text-muted">
+                          ≈ {tranchePlan.gapUsd !== null ? fmtUsd(tranchePlan.gapUsd) : "—"} USDT（按现价{" "}
+                          {fmtPrice(estimate.markPrice)}）
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="num mt-1 text-lg font-semibold text-up">已覆盖目标</div>
+                        <div className="text-[11px] text-muted">
+                          富余 {fmtBtc(-tranchePlan.gapBtc)} BTC
+                          {tranchePlan.gapUsd !== null ? ` ≈ ${fmtUsd(-tranchePlan.gapUsd)} USDT` : ""}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={applyTranches}
+                    disabled={tranchePlan.totalBtc <= 0}
+                    className="h-8 w-full rounded border border-accent/60 bg-accent/10 text-xs text-accent transition-colors hover:bg-accent/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    计入保证金并清空分批
+                  </button>
+                  <p className="text-[10px] leading-snug text-muted">
+                    按现价折算 USDT；未计买入手续费、换币滑点与资金费。
+                  </p>
+                </div>
+              </div>
+            </Card>
+          )}
+
           <div className="grid gap-4 xl:grid-cols-2">
             <Card title="计算明细" extra={<span className="text-xs text-muted">{isSpot ? "现货" : "逐仓"}</span>}>
               <dl className="grid grid-cols-1 gap-x-6 gap-y-2 px-4 py-3 text-xs sm:grid-cols-2">
@@ -1268,6 +1513,7 @@ export default function PositionManager() {
               <li>· 未计手续费、资金费与维持保证金档位对强平价的影响，实际强平价会略早于计算值；手续费按单边 Taker 费率，开仓与预估平仓各收一次。</li>
               <li>· 已有仓位可直接填交易所「保证金」（U本位 USDT、币本位 BTC）；留空则按「名义价值 / 杠杆」推导，点击「计入持仓保证金」可模拟补仓效果。</li>
               <li>· 本页按逐仓计算强平价；交易所全仓的强平价还取决于账户全部权益，可用「用交易所强平价校准保证金」反推出包含其他抵押的有效保证金。</li>
+              <li>· 分批补保证金按每笔「投入 USDT ÷ 买入价」买入 BTC 计入保证金；买入价越过该笔补前强平价时，价格到不了买点就会先强平。</li>
             </ul>
           </Card>
         </>

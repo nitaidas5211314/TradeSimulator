@@ -3,6 +3,7 @@ import {
   computePosition,
   liquidationPriceOf,
   marginForLiquidation,
+  planMarginTranches,
   topUpToLiquidation,
   validatePositionInput,
   type PositionInput,
@@ -184,5 +185,91 @@ describe("参数校验", () => {
   it("缺少保证金时无法给出强平价", () => {
     expect(liquidationPriceOf("linear", "long", 100, 1, 0, 0.005)).toBeNull();
     expect(liquidationPriceOf("spot", "long", 100, 1, 100, 0.005)).toBeNull();
+  });
+});
+
+describe("分批补保证金（币本位）", () => {
+  const planBase = {
+    side: "long" as const,
+    entryPrice: 107675,
+    qty: 107143 / 107675,
+    baseMargin: 1.256411,
+    maintenanceMarginRate: 0.005,
+    targetPrice: 40000,
+    markPrice: 52945.52,
+  };
+
+  it("逐笔累计 BTC 并推演强平价", () => {
+    const plan = planMarginTranches({
+      ...planBase,
+      tranches: [
+        { price: 50000, usdt: 5000 },
+        { price: 48000, usdt: 5000 },
+        { price: 45000, usdt: 5000 },
+      ],
+    });
+
+    expect(plan.totalUsdt).toBeCloseTo(15000);
+    expect(plan.totalBtc).toBeCloseTo(0.3152778, 6);
+    expect(plan.averagePrice).toBeCloseTo(47577.09, 2);
+    expect(plan.rows).toHaveLength(3);
+    expect(plan.rows[0].liquidationAfter).toBeCloseTo(45792.08, 2);
+    expect(plan.rows[1].liquidationAfter).toBeCloseTo(43849.61, 2);
+    expect(plan.rows[2].liquidationAfter).toBeCloseTo(41951.42, 2);
+    expect(plan.rows.every((row) => !row.blocked)).toBe(true);
+  });
+
+  it("按目标强平价给出 BTC 与 USDT 缺口", () => {
+    const plan = planMarginTranches({
+      ...planBase,
+      tranches: [
+        { price: 50000, usdt: 5000 },
+        { price: 48000, usdt: 5000 },
+        { price: 45000, usdt: 5000 },
+      ],
+    });
+
+    expect(plan.requiredMargin).toBeCloseTo(1.6969087, 6);
+    expect(plan.gapBtc).toBeCloseTo(0.1252199, 6);
+    expect(plan.gapUsd).toBeCloseTo(6629.83, 1);
+  });
+
+  it("买入价越过补前强平价时标记先强平", () => {
+    const plan = planMarginTranches({
+      ...planBase,
+      tranches: [{ price: 45000, usdt: 5000 }],
+    });
+    expect(plan.rows[0].blocked).toBe(true);
+  });
+
+  it("忽略未填完的行，空单方向同样适用", () => {
+    const plan = planMarginTranches({
+      ...planBase,
+      side: "short",
+      targetPrice: 120000,
+      tranches: [
+        { price: Number.NaN, usdt: 5000 },
+        { price: 110000, usdt: 5000 },
+      ],
+    });
+
+    expect(plan.rows[0].valid).toBe(false);
+    expect(plan.rows[0].btc).toBe(0);
+    expect(plan.totalBtc).toBeCloseTo(5000 / 110000, 8);
+    expect(plan.targetFeasible).toBe(true);
+    expect(plan.gapBtc).not.toBeNull();
+    expect(plan.gapBtc!).toBeLessThan(0);
+  });
+
+  it("目标价缺失时不给出缺口", () => {
+    const plan = planMarginTranches({
+      ...planBase,
+      targetPrice: Number.NaN,
+      tranches: [{ price: 50000, usdt: 5000 }],
+    });
+    expect(plan.targetFeasible).toBe(false);
+    expect(plan.requiredMargin).toBeNull();
+    expect(plan.gapBtc).toBeNull();
+    expect(plan.gapUsd).toBeNull();
   });
 });
