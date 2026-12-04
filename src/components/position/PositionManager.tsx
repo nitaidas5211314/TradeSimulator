@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useLiveTicker } from "@/components/paper/useLiveTicker";
 import { RiskChart } from "@/components/position/RiskChart";
 import { parseNum } from "@/components/simulator/costForm";
@@ -74,12 +75,129 @@ const riskTextClass = (level: RiskLevel | null) =>
 
 const ratioText = (v: number | null) => (v === null ? "—" : Number.isFinite(v) ? fmtPct(v, false) : "已击穿");
 
+interface ImportedState {
+  asset: AssetClass;
+  mode: PositionMode;
+  side: PositionSide;
+  form: Form;
+}
+
+const FORM_LABELS: Record<string, string> = {
+  entryPrice: "开仓价",
+  qty: "数量 / 名义价值",
+  markPrice: "当前价格",
+  leverage: "杠杆",
+  maintenanceMarginRate: "维持保证金率",
+  feeRate: "手续费率",
+  margin: "持仓保证金",
+  exchangeLiq: "交易所强平价",
+  target: "目标强平价",
+};
+
+const STRING_KEYS = [
+  "entryPrice",
+  "qty",
+  "markPrice",
+  "leverage",
+  "maintenanceMarginRate",
+  "feeRate",
+  "margin",
+  "exchangeLiq",
+  "target",
+] as const;
+
+const REQUIRED_NUMERIC = ["entryPrice", "qty", "markPrice", "leverage", "maintenanceMarginRate", "feeRate"] as const;
+const OPTIONAL_NUMERIC = ["margin", "exchangeLiq", "target"] as const;
+
+const fileStamp = () => {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+};
+
+/** 校验导入 JSON；兼容带 version 的导出文件与只有 data 的精简对象 */
+function parseImportPayload(raw: string): { state: ImportedState } | { error: string } {
+  const text = raw.trim();
+  if (!text) return { error: "请先粘贴 JSON 或选择文件" };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { error: "JSON 解析失败，请检查格式" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { error: "JSON 顶层必须是对象" };
+  }
+
+  const root = parsed as Record<string, unknown>;
+  if (root.version !== undefined && root.version !== 1) {
+    return { error: `不支持的版本：${String(root.version)}` };
+  }
+  const data =
+    root.data && typeof root.data === "object" && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root;
+
+  const asset = data.asset;
+  if (asset !== "spot" && asset !== "linear" && asset !== "inverse") {
+    return { error: "asset 须为 spot / linear / inverse" };
+  }
+  const mode = data.mode;
+  if (mode !== "plan" && mode !== "existing") {
+    return { error: "mode 须为 plan / existing" };
+  }
+  const side = data.side === undefined ? "long" : data.side;
+  if (side !== "long" && side !== "short") {
+    return { error: "side 须为 long / short" };
+  }
+
+  const formRaw = data.form;
+  if (!formRaw || typeof formRaw !== "object" || Array.isArray(formRaw)) {
+    return { error: "缺少 form 对象" };
+  }
+  const source = formRaw as Record<string, unknown>;
+  const form: Form = { ...DEFAULT_FORM };
+
+  for (const key of STRING_KEYS) {
+    const value = source[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" && typeof value !== "number") {
+      return { error: `字段「${FORM_LABELS[key]}」类型不正确` };
+    }
+    form[key] = String(value);
+  }
+  if (source.qtyUnit !== undefined) {
+    if (source.qtyUnit !== "btc" && source.qtyUnit !== "usd") {
+      return { error: "qtyUnit 须为 btc / usd" };
+    }
+    form.qtyUnit = source.qtyUnit;
+  }
+
+  for (const key of REQUIRED_NUMERIC) {
+    const value = parseNum(form[key]);
+    if (!Number.isFinite(value) || value <= 0) {
+      return { error: `字段「${FORM_LABELS[key]}」不是有效的正数` };
+    }
+  }
+  for (const key of OPTIONAL_NUMERIC) {
+    if (form[key].trim() === "") continue;
+    const value = parseNum(form[key]);
+    if (!Number.isFinite(value) || value < 0) {
+      return { error: `字段「${FORM_LABELS[key]}」不是有效的非负数` };
+    }
+  }
+
+  return { state: { asset, mode, side, form } };
+}
+
 export default function PositionManager() {
   const [asset, setAsset] = useState<AssetClass>("linear");
   const [mode, setMode] = useState<PositionMode>("plan");
   const [side, setSide] = useState<PositionSide>("long");
   const [form, setForm] = useState<Form>(DEFAULT_FORM);
   const [calibrationMsg, setCalibrationMsg] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const patch = (next: Partial<Form>) => setForm((f) => ({ ...f, ...next }));
 
@@ -93,6 +211,21 @@ export default function PositionManager() {
     const text = String(roundPrice(price));
     setForm((f) => ({ ...f, entryPrice: text, markPrice: text }));
   }, [live.ticker]);
+
+  // 设置弹窗打开时锁定页面滚动，Esc 关闭
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSettingsOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [settingsOpen]);
 
   const entryNum = parseNum(form.entryPrice);
   const qtyNum = parseNum(form.qty);
@@ -122,6 +255,27 @@ export default function PositionManager() {
   const isInverse = asset === "inverse";
   const unit = estimate?.marginUnit ?? "USDT";
   const leverageNum = parseNum(form.leverage);
+
+  const positionSummary = `${ASSET_CLASS_LABEL[asset]} · ${mode === "plan" ? "预估开仓" : "已有仓位"}${
+    isSpot ? "" : ` · ${side === "long" ? "做多" : "做空"}`
+  }`;
+
+  // 弹窗打开时生成当前快照；数据变化（例如导入）后同步刷新
+  const exportJson = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          app: "TradeSim/positions",
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          summary: positionSummary,
+          data: { asset, mode, side, form },
+        },
+        null,
+        2,
+      ),
+    [asset, mode, side, form, positionSummary],
+  );
 
   const markPrice = mode === "existing" && Number.isFinite(input.markPrice) ? input.markPrice : input.entryPrice;
   const notionalPreview = Number.isFinite(entryNum * qtyBtc) ? entryNum * qtyBtc : 0;
@@ -454,6 +608,16 @@ export default function PositionManager() {
     });
   };
 
+  const applyImportedState = (next: ImportedState) => {
+    setAsset(next.asset);
+    setMode(next.mode);
+    setSide(next.side);
+    setForm(next.form);
+    // 导入值是用户明确给定的，阻止实时价首次回填覆盖
+    seeded.current = true;
+    setCalibrationMsg("");
+  };
+
   const fillLive = () => {
     const price = live.ticker?.price;
     if (!price) return;
@@ -751,6 +915,16 @@ export default function PositionManager() {
               行情不可用，重试
             </SmallButton>
           ) : null}
+          <span className="h-5 w-px bg-line" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            title="设置：导入 / 导出当前数据"
+            aria-label="设置"
+            className="flex h-8 w-8 items-center justify-center rounded border border-line text-muted transition-colors hover:border-accent hover:text-accent"
+          >
+            <GearIcon />
+          </button>
         </div>
       </div>
 
@@ -1098,6 +1272,17 @@ export default function PositionManager() {
           </Card>
         </>
       )}
+      {settingsOpen && typeof document !== "undefined"
+        ? createPortal(
+            <SettingsDialog
+              json={exportJson}
+              summary={positionSummary}
+              onClose={() => setSettingsOpen(false)}
+              onApply={applyImportedState}
+            />,
+            document.body,
+          )
+        : null}
     </SimulatorLayout>
   );
 }
@@ -1178,5 +1363,224 @@ function ChartLegend({ spot, liquidation }: { spot: boolean; liquidation: boolea
         </span>
       ))}
     </div>
+  );
+}
+
+const dialogSecondaryButton =
+  "h-8 rounded border border-line px-3 text-xs text-muted transition-colors hover:border-accent hover:text-accent";
+const dialogPrimaryButton =
+  "h-8 rounded border border-accent/60 bg-accent/10 px-3 text-xs text-accent transition-colors hover:bg-accent/20";
+
+function SettingsDialog({
+  json,
+  summary,
+  onClose,
+  onApply,
+}: {
+  json: string;
+  summary: string;
+  onClose: () => void;
+  onApply: (state: ImportedState) => void;
+}) {
+  const [importText, setImportText] = useState("");
+  const [importMsg, setImportMsg] = useState<{ type: "ok" | "error"; text: string } | null>(null);
+  const [exportMsg, setExportMsg] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    panelRef.current?.focus();
+  }, []);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(json);
+      setExportMsg("已复制到剪贴板");
+    } catch {
+      setExportMsg("复制失败，请手动全选复制");
+    }
+  };
+
+  const download = () => {
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `tradesim-positions-${fileStamp()}.json`;
+    anchor.rel = "noopener";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setExportMsg("已开始下载");
+  };
+
+  const readFile = async (file: File) => {
+    if (file.size > 1024 * 1024) {
+      setImportMsg({ type: "error", text: "文件过大（上限 1 MB）" });
+      return;
+    }
+    try {
+      setImportText(await file.text());
+      setImportMsg(null);
+    } catch {
+      setImportMsg({ type: "error", text: "读取文件失败" });
+    }
+  };
+
+  const apply = () => {
+    const result = parseImportPayload(importText);
+    if ("error" in result) {
+      setImportMsg({ type: "error", text: result.error });
+      return;
+    }
+    onApply(result.state);
+    setImportMsg({ type: "ok", text: "导入成功，已应用到当前页面。" });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <button
+        type="button"
+        aria-label="关闭设置"
+        onClick={onClose}
+        className="absolute inset-0 cursor-default bg-black/60 backdrop-blur-[1px]"
+      />
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="positions-settings-title"
+        tabIndex={-1}
+        className="relative flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl outline-none"
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
+          <div>
+            <h2 id="positions-settings-title" className="text-sm font-medium">
+              设置
+            </h2>
+            <p className="text-[11px] text-muted">当前页面：{summary}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="flex h-8 w-8 items-center justify-center rounded border border-line text-muted transition-colors hover:border-accent hover:text-accent"
+          >
+            <CloseIcon />
+          </button>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+          <section className="space-y-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-medium text-fg">导出当前数据</h3>
+                <p className="text-[11px] leading-snug text-muted">
+                  资产、模式、方向与全部输入项，可保存为 JSON 备份。
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button type="button" onClick={copy} className={dialogSecondaryButton}>
+                  复制
+                </button>
+                <button type="button" onClick={download} className={dialogSecondaryButton}>
+                  下载 .json
+                </button>
+              </div>
+            </div>
+            <textarea
+              readOnly
+              value={json}
+              onFocus={(event) => event.currentTarget.select()}
+              spellCheck={false}
+              className="h-56 w-full resize-y rounded border border-line bg-panel-2 p-2 font-mono text-[11px] leading-relaxed text-fg outline-none focus:border-accent"
+            />
+            {exportMsg && <p className="text-[11px] text-muted">{exportMsg}</p>}
+          </section>
+
+          <section className="space-y-2 border-t border-line pt-4">
+            <div>
+              <h3 className="text-xs font-medium text-fg">导入数据</h3>
+              <p className="text-[11px] leading-snug text-muted">
+                粘贴上面格式的 JSON，或选择文件；导入会覆盖当前页面的输入。
+              </p>
+            </div>
+            <textarea
+              value={importText}
+              onChange={(event) => {
+                setImportText(event.target.value);
+                setImportMsg(null);
+              }}
+              spellCheck={false}
+              placeholder='{"version":1,"data":{...}}'
+              className="h-32 w-full resize-y rounded border border-line bg-panel-2 p-2 font-mono text-[11px] leading-relaxed text-fg outline-none placeholder:text-muted/50 focus:border-accent"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) void readFile(file);
+                  event.target.value = "";
+                }}
+              />
+              <button type="button" onClick={() => fileRef.current?.click()} className={dialogSecondaryButton}>
+                选择文件
+              </button>
+              <button type="button" onClick={apply} className={dialogPrimaryButton}>
+                导入并应用
+              </button>
+            </div>
+            {importMsg && (
+              <p className={`text-[11px] ${importMsg.type === "error" ? "text-down" : "text-up"}`}>{importMsg.text}</p>
+            )}
+          </section>
+
+          <p className="border-t border-line pt-3 text-[10px] leading-snug text-muted">
+            导入只影响当前浏览器里的页面输入，不会上传到服务器；导出的 JSON 也不包含账户或密钥信息。
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
+function CloseIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M18 6 6 18M6 6l12 12" />
+    </svg>
   );
 }
