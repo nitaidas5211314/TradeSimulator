@@ -1265,7 +1265,7 @@ export default function PositionManager() {
                           <th className="px-2 py-1.5 text-right font-normal">得到 BTC</th>
                           <th className="px-2 py-1.5 text-right font-normal">补后保证金</th>
                           <th className="px-2 py-1.5 text-right font-normal">补后强平价</th>
-                          <th className="w-8 px-1 py-1.5" />
+                          <th className="w-10 px-1 py-1.5" />
                         </tr>
                       </thead>
                       <tbody>
@@ -1298,15 +1298,16 @@ export default function PositionManager() {
                                 {row.liquidationAfter ? fmtPrice(row.liquidationAfter) : "—"}
                                 {row.blocked && <div className="text-[10px]">先于成交强平</div>}
                               </td>
-                              <td className="w-8 py-1.5 pl-4 pr-1 text-right">
+                              <td className="w-10 whitespace-nowrap py-1.5 pl-3 pr-1 text-right">
                                 <button
                                   type="button"
                                   aria-label={`删除第 ${index + 1} 笔`}
+                                  title="删除这一笔"
                                   onClick={() => removeTranche(formRow.id)}
                                   disabled={tranches.length === 1}
-                                  className="text-muted/60 transition-colors hover:text-down disabled:opacity-30"
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded text-muted/70 transition-colors hover:bg-panel-2 hover:text-down disabled:opacity-30"
                                 >
-                                  ×
+                                  <TrashIcon />
                                 </button>
                               </td>
                             </tr>
@@ -1810,6 +1811,24 @@ function GearIcon() {
     >
       <circle cx="12" cy="12" r="3" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
+function TrashIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6" />
     </svg>
   );
 }
